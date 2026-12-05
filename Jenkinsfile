@@ -1,45 +1,71 @@
 pipeline {
-    agent { label 'python-agent' }
-    options { skipDefaultCheckout(); disableConcurrentBuilds() }
+    agent { label 'slave1' }
+
     environment {
-        IMAGE_REPO = 'loksaieta/python-webapp'
-        KUBE_NAMESPACE = 'default'
+        DOCKERHUB_CREDENTIALS = credentials('dockerloginid')
+        IMAGE_NAME = 'loksaieta/python-webapp'
+        IMAGE_TAG = "${BUILD_NUMBER}"
     }
+
     stages {
-        stage('SCM Checkout') {
-            steps { deleteDir(); checkout scm; sh 'hostname; pwd; git rev-parse HEAD' }
-        }
-        stage('Python Build and Test') {
+        stage('SCM_Checkout') {
             steps {
-                sh '''python3 -m venv .venv
-                .venv/bin/python -m pip install -r requirements-dev.txt
-                .venv/bin/python -m compileall app.py
-                .venv/bin/python -m pytest -v --junitxml=test-results.xml'''
-            }
-            post { always { junit 'test-results.xml' } }
-        }
-        stage('Docker Build') {
-            steps { sh 'docker build -t "$IMAGE_REPO:$BUILD_NUMBER" .' }
-        }
-        stage('Docker Push') {
-            steps {
-                withCredentials([usernamePassword(credentialsId: 'dockerhub-credentials', usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_TOKEN')]) {
-                    sh '''set +x
-                    export DOCKER_CONFIG=$(mktemp -d)
-                    trap 'rm -rf "$DOCKER_CONFIG"' EXIT
-                    printf '%s' "$DOCKER_TOKEN" | docker login -u "$DOCKER_USER" --password-stdin
-                    docker push "$IMAGE_REPO:$BUILD_NUMBER"'''
-                }
+                echo 'Perform SCM Check out'
+                git branch: 'main',
+                    url: 'https://github.com/PL-DevOps-Cloud-0930/python-webapp-project.git'
             }
         }
-        stage('Deploy to Kubernetes') {
+
+        stage('Application Build') {
             steps {
-                withCredentials([file(credentialsId: 'kubeconfig', variable: 'KUBECONFIG')]) {
-                    sh '''sed -e "s|__IMAGE__|$IMAGE_REPO:$BUILD_NUMBER|g" -e "s|__VERSION__|$BUILD_NUMBER|g" kubedeploy.yaml | kubectl -n "$KUBE_NAMESPACE" apply -f -
-                    kubectl -n "$KUBE_NAMESPACE" rollout status deployment/python-webapp --timeout=180s
-                    kubectl -n "$KUBE_NAMESPACE" get pods,svc -l app=python-webapp'''
-                }
+                echo 'Perform Python Application Build'
+
+                sh '''
+                    python3 --version
+
+                    python3 -m venv .venv
+
+                    .venv/bin/python -m pip install -r requirements-dev.txt
+
+                    .venv/bin/python -m pip check
+
+                    .venv/bin/python -m compileall app.py
+
+                    .venv/bin/python -m pytest -v
+                '''
             }
         }
+
+        stage('Application Image Build') {
+            steps {
+                sh 'docker build -t "$IMAGE_NAME:$IMAGE_TAG" .'
+            }
+        }
+
+        stage('Login2DockerHub') {
+            steps {
+                sh '''
+                    printf '%s' "$DOCKERHUB_CREDENTIALS_PSW" | \
+                    docker login -u "$DOCKERHUB_CREDENTIALS_USR" --password-stdin
+                '''
+            }
+        }
+
+        stage('Publish_to_Docker_Registry') {
+            steps {
+                sh 'docker push "$IMAGE_NAME:$IMAGE_TAG"'
+            }
+        }
+		stage('Deploy to Kubernetes') {
+			steps {
+				sh '''
+					sed -i "s|__IMAGE__|$IMAGE_NAME:$IMAGE_TAG|g;
+							s|__VERSION__|$IMAGE_TAG|g" kubedeploy.yaml
+				'''				
+              script{
+				sshPublisher(publishers: [sshPublisherDesc(configName: 'PL_Kubernetes_Master', transfers: [sshTransfer(cleanRemote: false, excludes: '', execCommand: 'kubectl apply -f kubedeploy.yaml', execTimeout: 120000, flatten: false, makeEmptyDirs: false, noDefaultExcludes: false, patternSeparator: '[, ]+', remoteDirectory: '.', remoteDirectorySDF: false, removePrefix: '', sourceFiles: '*.yaml')], usePromotionTimestamp: false, useWorkspaceInPromotion: false, verbose: false)])
+			  }				
+			}
+		}
     }
 }
